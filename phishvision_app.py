@@ -2,6 +2,7 @@
 
 Run:  streamlit run phishvision_app.py
 """
+import base64
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from contextlib import contextmanager
 from io import BytesIO
 from typing import Literal, Optional
 
+import requests
 import streamlit as st
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
@@ -19,12 +21,16 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
 from PIL import Image, UnidentifiedImageError
-from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")  # never shown in the UI or logs
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "")  # chosen by you from the official models page
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()  # never shown in the UI or logs
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip()  # chosen by you from the official models page
+# Second and third "council members" - both optional, both have free tiers.
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "").strip()  # a vision-capable ":free" model id
+MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY", "").strip()
+MISTRAL_MODEL = os.getenv("MISTRAL_MODEL", "pixtral-12b-2409").strip()  # vision model, free tier
 DB_PATH = os.getenv("DB_PATH", "phishvision.db")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "5")) * 1024 * 1024
 MAX_PIXELS = 25_000_000
@@ -76,6 +82,29 @@ what is visible. Rules:
 - If the image is unreadable or not a message/login page, set assessable=false.
 - Recommendations must be defensive (do not click, verify via the official site, report, etc.).
 - Mention what extra evidence (full email headers, DNS/WHOIS, server logs) would be needed."""
+
+# Gemini gets a native Pydantic response_schema (see analyze_with_gemini). The other two
+# providers only support generic "JSON mode", so they need the shape spelled out in the prompt;
+# the result is still re-validated against AIFindings before anything is shown or stored.
+JSON_SCHEMA_PROMPT = """Analyze the attached screenshot and respond with ONLY one JSON object
+(no markdown fences, no extra text) with exactly these keys:
+{"assessable": true|false, "summary": "...", "confidence": "low"|"medium"|"high",
+ "indicators": [{"category": "brand_impersonation"|"sender"|"url_domain"|"urgency"|
+   "credential_request"|"attachment_or_cta"|"visual_inconsistency"|"other",
+   "description": "...", "evidence": "...",
+   "evidence_type": "observed"|"inferred"|"unverifiable",
+   "severity": "low"|"medium"|"high", "explanation": "..."}],
+ "visible_sender": "..."|null, "potentially_impersonated_brand": "..."|null,
+ "extracted_urls": ["..."], "requested_user_action": "..."|null,
+ "recommended_actions": ["..."], "limitations": ["..."]}"""
+
+
+def parse_ai_json(text: str) -> AIFindings:
+    cleaned = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
+    try:
+        return AIFindings.model_validate_json(cleaned)
+    except ValidationError:
+        raise AnalysisError("The model returned an invalid report. Please retry.") from None
 
 
 # ------------------------------------------------------- image validation
@@ -136,6 +165,59 @@ def analyze_with_gemini(image_bytes: bytes, mime: str) -> AIFindings:
         raise AnalysisError("Could not reach the AI provider (network/timeout). Please retry.") from None
 
 
+def _openai_style_vision_call(url: str, headers: dict, model: str, image_bytes: bytes, mime: str,
+                              label: str) -> str:
+    """Shared HTTP call for providers that speak the OpenAI-style chat/completions format
+    (OpenRouter and Mistral both do). Returns the raw text the model produced."""
+    b64 = base64.b64encode(image_bytes).decode()
+    payload = {
+        "model": model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": [
+                {"type": "text", "text": JSON_SCHEMA_PROMPT},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+            ]},
+        ],
+    }
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=45)
+    except requests.RequestException:
+        raise AnalysisError(f"Could not reach {label} (network/timeout). Please retry.") from None
+    if resp.status_code == 429:
+        raise AnalysisError(f"{label}: rate limit reached. Wait a minute and retry.")
+    if resp.status_code in (401, 403):
+        raise AnalysisError(f"{label}: API key is invalid or lacks permission.")
+    if resp.status_code != 200:
+        raise AnalysisError(f"{label} returned an error (code {resp.status_code}): "
+                            f"{resp.text[:200]}")
+    try:
+        return resp.json()["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, ValueError):
+        raise AnalysisError(f"{label} returned an unexpected response shape.") from None
+
+
+def analyze_with_openrouter(image_bytes: bytes, mime: str) -> AIFindings:
+    if not OPENROUTER_API_KEY or not OPENROUTER_MODEL:
+        raise AnalysisError("OpenRouter is not configured. Set OPENROUTER_API_KEY and "
+                            "OPENROUTER_MODEL in .env.")
+    headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}"}
+    text = _openai_style_vision_call("https://openrouter.ai/api/v1/chat/completions", headers,
+                                     OPENROUTER_MODEL, image_bytes, mime, "OpenRouter")
+    return parse_ai_json(text)
+
+
+def analyze_with_mistral(image_bytes: bytes, mime: str) -> AIFindings:
+    if not MISTRAL_API_KEY or not MISTRAL_MODEL:
+        raise AnalysisError("Mistral is not configured. Set MISTRAL_API_KEY in .env.")
+    headers = {"Authorization": f"Bearer {MISTRAL_API_KEY}"}
+    text = _openai_style_vision_call("https://api.mistral.ai/v1/chat/completions", headers,
+                                     MISTRAL_MODEL, image_bytes, mime, "Mistral")
+    return parse_ai_json(text)
+
+
 # --------------------------------------------------------- risk scoring
 SEVERITY_WEIGHT = {"low": 5, "medium": 15, "high": 30}
 EVIDENCE_FACTOR = {"observed": 1.0, "inferred": 0.6, "unverifiable": 0.2}
@@ -146,7 +228,7 @@ def risk_level(score: int) -> str:
     return "Low" if score < 25 else "Medium" if score < 50 else "High" if score < 75 else "Critical"
 
 
-def build_report(f: AIFindings) -> dict:
+def build_report(f: AIFindings, provider: str = "gemini", model: str = "") -> dict:
     """Heuristic score (not a probability). Per category: strongest finding counts fully,
     the rest count 25% (reduces double counting); each category is capped."""
     groups: dict[str, list[float]] = {}
@@ -170,8 +252,104 @@ def build_report(f: AIFindings) -> dict:
     reasons = [f"{c.replace('_', ' ')}: +{round(v)}" for c, v in top]
     report = f.model_dump()
     report.update(verdict=verdict, risk_score=score, risk_level=risk_level(score),
-                  score_reasons=reasons, provider="gemini", model=GEMINI_MODEL)
+                  score_reasons=reasons, provider=provider, model=model or provider)
     return report
+
+
+# ------------------------------------------------------- multi-provider council
+# Each entry: (display name, analyze_fn, "is this provider configured?" check).
+COUNCIL = [
+    ("Gemini", analyze_with_gemini, lambda: bool(GEMINI_API_KEY and GEMINI_MODEL), lambda: GEMINI_MODEL),
+    ("OpenRouter", analyze_with_openrouter, lambda: bool(OPENROUTER_API_KEY and OPENROUTER_MODEL),
+     lambda: OPENROUTER_MODEL),
+    ("Mistral", analyze_with_mistral, lambda: bool(MISTRAL_API_KEY and MISTRAL_MODEL), lambda: MISTRAL_MODEL),
+]
+
+
+def analyze_with_council(image_bytes: bytes, mime: str) -> dict:
+    """Calls every *configured* provider independently, scores each with the same risk-scoring
+    component, and returns {'consensus': <merged report>, 'members': [<report or error>, ...]}.
+    A provider with no API key in .env is skipped silently, so the app degrades gracefully down
+    to a single provider."""
+    members = []
+    for name, analyze_fn, is_configured, model_fn in COUNCIL:
+        if not is_configured():
+            continue
+        try:
+            findings = analyze_fn(image_bytes, mime)
+            report = build_report(findings, provider=name.lower(), model=model_fn())
+            report["_source"] = name
+            members.append(report)
+        except AnalysisError as exc:
+            members.append({"_source": name, "_error": str(exc)})
+
+    if not members:
+        raise AnalysisError("No AI provider is configured. Set at least one of GEMINI_API_KEY, "
+                            "OPENROUTER_API_KEY or MISTRAL_API_KEY in .env.")
+    successful = [m for m in members if "_error" not in m]
+    if not successful:
+        details = "; ".join(f"{m['_source']}: {m['_error']}" for m in members)
+        raise AnalysisError(f"Every configured provider failed. {details}")
+    return {"consensus": build_consensus(successful, members), "members": members}
+
+
+def _merge_unique(reports: list[dict], key: str) -> list[str]:
+    seen, out = set(), []
+    for r in reports:
+        for v in (r.get(key) or []):
+            if v not in seen:
+                seen.add(v); out.append(v)
+    return out
+
+
+def build_consensus(successful: list[dict], all_members: list[dict]) -> dict:
+    """The combined 'council verdict': average score across the models that answered, indicators
+    from all of them tagged by source, and a note about any model that failed to respond."""
+    avg_score = round(sum(r["risk_score"] for r in successful) / len(successful))
+    if all(r["verdict"] == "Inconclusive" for r in successful):
+        verdict = "Inconclusive"
+    elif avg_score >= 50:
+        verdict = "Likely Phishing"
+    elif avg_score >= 25:
+        verdict = "Suspicious"
+    else:
+        verdict = "Likely Legitimate"
+
+    indicators = []
+    for r in successful:
+        for ind in r["indicators"]:
+            tagged = dict(ind); tagged["source"] = r["_source"]
+            indicators.append(tagged)
+
+    senders = sorted({r["visible_sender"] for r in successful if r.get("visible_sender")})
+    brands = sorted({r["potentially_impersonated_brand"] for r in successful
+                     if r.get("potentially_impersonated_brand")})
+    failed_names = [m["_source"] for m in all_members if "_error" in m]
+    limitations = _merge_unique(successful, "limitations")
+    limitations.append(f"Consensus of {len(successful)} model(s): "
+                       + ", ".join(r["_source"] for r in successful) + ". Risk score is the "
+                       "average of each model's independently computed, heuristic score.")
+    if failed_names:
+        limitations.append(f"{', '.join(failed_names)} did not return a result and "
+                           "were excluded from this consensus.")
+
+    return {
+        "verdict": verdict, "risk_score": avg_score, "risk_level": risk_level(avg_score),
+        "score_reasons": [f"Average across {len(successful)} model(s)"],
+        "summary": " | ".join(f"{r['_source']}: {r['summary']}" for r in successful),
+        "confidence": successful[0]["confidence"] if len(successful) == 1 else "medium",
+        "assessable": any(r.get("assessable") for r in successful),
+        "indicators": indicators,
+        "visible_sender": " / ".join(senders) or None,
+        "potentially_impersonated_brand": " / ".join(brands) or None,
+        "extracted_urls": _merge_unique(successful, "extracted_urls"),
+        "requested_user_action": next((r["requested_user_action"] for r in successful
+                                       if r.get("requested_user_action")), None),
+        "recommended_actions": _merge_unique(successful, "recommended_actions"),
+        "limitations": limitations,
+        "provider": "consensus",
+        "model": " + ".join(r["_source"] for r in successful),
+    }
 
 
 # -------------------------------------------------- attack library (educational)
@@ -376,7 +554,9 @@ def show_report(r: dict) -> None:
             st.text("None visible")
     st.markdown("### Indicators")
     for i in r["indicators"]:
-        with st.expander(f"[{i['severity'].upper()}] {i['category'].replace('_', ' ')} ({i['evidence_type']})"):
+        src_tag = f" — {i['source']}" if "source" in i else ""
+        with st.expander(f"[{i['severity'].upper()}] {i['category'].replace('_', ' ')} "
+                         f"({i['evidence_type']}){src_tag}"):
             st.text("Description: " + i["description"]); st.text("Evidence: " + i["evidence"])
             st.text("Why it matters: " + i["explanation"])
     st.markdown("### Recommended actions")
@@ -409,25 +589,44 @@ def auth_page() -> None:
                 st.error(err) if err else st.success("Account created. You can log in now.")
 
 
+def show_council_result(user: dict, result: dict) -> None:
+    """Renders the consensus on top and each council member's full report below it, and
+    persists the consensus (only) to the user's history."""
+    try:
+        save_report(user["id"], result["consensus"])
+        st.success("Analysis complete and saved to your history.")
+    except sqlite3.Error:
+        st.error("Could not save the report (database error).")
+
+    n = len(result["members"])
+    st.markdown(f"## Council consensus ({n} model{'s' if n != 1 else ''} consulted)")
+    show_report(result["consensus"])
+
+    st.markdown("## Individual model opinions")
+    for m in result["members"]:
+        if "_error" in m:
+            with st.expander(f"{m['_source']} — unavailable"):
+                st.error(m["_error"])
+        else:
+            with st.expander(f"{m['_source']} — {m['verdict']} ({m['risk_score']}/100)"):
+                show_report(m)
+
+
 def analyze_page(user: dict) -> None:
     st.title("Analyze a screenshot")
-    st.info("Free-tier Gemini usage may let Google use inputs for training. Use synthetic or "
+    st.info("Free-tier usage may let a provider use inputs for training. Use synthetic or "
             "non-sensitive screenshots. Uploads are processed in memory and never stored.")
     up = st.file_uploader("PNG / JPG / JPEG, max 5 MB", type=["png", "jpg", "jpeg"])
     if up and st.button("Analyze"):
         try:
             image, mime = validate_image(up.name, up.getvalue())
-            with st.spinner("Analyzing..."):
-                report = build_report(analyze_with_gemini(image, mime))
-            save_report(user["id"], report)
-            st.success("Analysis complete and saved to your history.")
-            show_report(report)
+            with st.spinner("Consulting AI providers..."):
+                result = analyze_with_council(image, mime)
+            show_council_result(user, result)
         except ValueError as exc:
             st.error(str(exc))
         except AnalysisError as exc:
             st.error(f"{exc} (No result was generated.)")
-        except sqlite3.Error:
-            st.error("Could not save the report (database error).")
 
 
 def attack_library_page(user: dict) -> None:
@@ -486,11 +685,9 @@ def attack_library_page(user: dict) -> None:
                 sender, subject, body = scenario["sender"], scenario.get("subject", ""), variant
                 png = render_email_image(sender, subject, body)
                 image, mime = validate_image("generated.png", png)
-                with st.spinner("Analyzing..."):
-                    report = build_report(analyze_with_gemini(image, mime))
-                save_report(user["id"], report)
-                st.success("Generated sample analyzed and saved to your history.")
-                show_report(report)
+                with st.spinner("Consulting AI providers..."):
+                    result = analyze_with_council(image, mime)
+                show_council_result(user, result)
             except ValueError as exc:
                 st.error(str(exc))
             except AnalysisError as exc:
