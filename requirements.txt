@@ -4,3 +4,4 @@ pillow
 pydantic
 argon2-cffi
 python-dotenv
+requests
