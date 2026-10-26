@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
 from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
